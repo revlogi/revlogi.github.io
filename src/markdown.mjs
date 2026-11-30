@@ -21,6 +21,8 @@ const highlighter = await createHighlighter({
 		"html",
 		"json",
 		"diff",
+		"verilog",
+		"scala",
 	],
 });
 const md = new MarkdownIt({
