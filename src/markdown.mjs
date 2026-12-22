@@ -3,11 +3,22 @@ import MarkdownIt from "markdown-it";
 import anchor from "markdown-it-anchor";
 import footnote from "markdown-it-footnote";
 import texmath from "markdown-it-texmath";
-import { createHighlighter } from "shiki";
+import { bundledThemes, createHighlighter } from "shiki";
+
+async function commentItalicsOnly(name) {
+	const theme = structuredClone((await bundledThemes[name]()).default);
+	for (const { scope, settings } of theme.tokenColors) {
+		if (settings.fontStyle !== "italic") continue;
+		const scopes = Array.isArray(scope) ? scope : [scope];
+		if (!scopes.some((s) => s.includes("comment"))) settings.fontStyle = "";
+	}
+	return theme;
+}
 
 // Async library initialization finishes before Gleam's synchronous main runs.
+const themes = { light: "catppuccin-latte", dark: "catppuccin-macchiato" };
 const highlighter = await createHighlighter({
-	themes: ["vitesse-light", "vitesse-dark"],
+	themes: await Promise.all(Object.values(themes).map(commentItalicsOnly)),
 	langs: [
 		"bash",
 		"js",
@@ -23,6 +34,7 @@ const highlighter = await createHighlighter({
 		"diff",
 		"verilog",
 		"scala",
+		"swift",
 	],
 });
 const md = new MarkdownIt({
@@ -33,10 +45,7 @@ const md = new MarkdownIt({
 		const code = source.replace(/\n$/, "");
 		if (lang) {
 			try {
-				return highlighter.codeToHtml(code, {
-					lang,
-					themes: { light: "vitesse-light", dark: "vitesse-dark" },
-				});
+				return highlighter.codeToHtml(code, { lang, themes });
 			} catch {
 				// Unsupported languages retain escaped, line-wrapped code.
 			}

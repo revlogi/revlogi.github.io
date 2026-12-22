@@ -377,6 +377,18 @@ test("Haskell code receives dual-theme syntax highlighting", () => {
 	expect(html).toContain('class="shiki');
 	expect(html).toContain("--shiki-dark");
 });
+test("Swift code receives dual-theme syntax highlighting", () => {
+	const html = ok(runtime.render_markdown("```swift\nlet value = 42\n```"));
+	expect(html).toContain('class="shiki');
+	expect(html).toContain("--shiki-dark");
+});
+test("only comments use italics in both code themes", () => {
+	const html = ok(runtime.render_markdown("```cpp\nwithScope(); // hello\n```"));
+	const [code, comment] = html.split("();</span>");
+	expect(code).not.toContain("italic");
+	expect(comment).toContain(";font-style:italic");
+	expect(comment).toContain("--shiki-dark-font-style:italic");
+});
 test("unsupported code language falls back to escaped code", () => {
 	expect(ok(runtime.render_markdown("```unknown-language\n<bad>\n```"))).toBe(
 		'<pre><code><span class="line">&lt;bad&gt;</span></code></pre>\n',

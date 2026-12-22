@@ -11,6 +11,7 @@
 	--surface: #ede7f8;
 	--blockquote-text: #3f3556;
 	--blockquote-border: #a855f7;
+	--code-bg: #f2eef9;
 	--code-inline-text: #7e22ce;
 	--code-inline-bg: #ede7f8;
 	--code-inline-border: #d7ccf0;
@@ -33,6 +34,7 @@ html[data-theme="dark"] {
 	--surface: #313546;
 	--blockquote-text: #f0eeff;
 	--blockquote-border: #c084fc;
+	--code-bg: #242839;
 	--code-inline-text: #e9d5ff;
 	--code-inline-bg: #313546;
 	--code-inline-border: #616682;
@@ -335,17 +337,14 @@ pre {
 }
 
 pre {
+	background-color: var(--code-bg) !important;
 	overflow-x: auto;
 	padding: 1rem 1.25rem;
 	border-radius: 0.5rem;
 	border: 1px solid var(--border);
 }
 
-html[data-theme="dark"] .shiki {
-	color: var(--shiki-dark) !important;
-	background-color: #1c1828 !important;
-}
-
+html[data-theme="dark"] .shiki,
 html[data-theme="dark"] .shiki span {
 	color: var(--shiki-dark) !important;
 }
