@@ -1,17 +1,21 @@
 ---
 title: "Verilog is Too Hard to Write!"
-description: "Using a 4-stage pipelined adder to compare Verilog and Chisel from a PL perspective"
+description: "Why is it so hard to find a two-cycle delay in a Verilog adder? A detour through Chisel, left folds, and types."
 publishDate: "28 November 2026"
 tags: [pl]
 ---
 
-Recently, I've been struggling with my [digital logic labs](https://github.com/revlogi/USTB-Digital-Logic-2026). Dealing with a bunch of IO stuff is already painful, and writing in a language called Verilog just adds to the pain.
+Recently, I've been struggling with my [digital logic labs](https://github.com/revlogi/USTB-Digital-Logic-2026). Dealing with all the I/O is painful enough, and having to write Verilog certainly doesn't help.
 
-From a [PL](https://en.wikipedia.org/wiki/Programming_language_theory) perspective, I think the main problem here is that the abstraction Verilog provides is too low-level.
+What frustrates me most is that sometimes I have a perfectly clear picture of a circuit in my head, yet translating that picture into Verilog takes considerably more effort than designing the circuit itself.
+
+Take a 4-stage pipelined adder, for example.
 
 ## Manual Structure, Manual Time
 
-Let's take a 4-stage pipelined adder as an example:
+I want to add two 32-bit numbers, one byte at a time, starting with the least significant byte. Each stage adds a pair of bytes and passes its carry on to the next stage. Once the pipeline fills up, I get a new 32-bit sum every cycle.
+
+Here's the Verilog implementation GPT and I came up with:
 
 ```verilog
 module pipelined_adder32 (
@@ -65,62 +69,99 @@ module pipelined_adder32 (
     // Stage 4 is combinational; the low 24 bits come from the same R3 entry
     assign {cout, SUM} = {byte4, s3_sum};
 endmodule
-
 ```
 
-The code above is the best way I (and GPT) can come up with to implement this adder in Verilog.
+And here's the circuit:
 
-Basically, what it does is store the data needed for the next stage (`s1_*`, `s2_*`, `s3_*`) and pass the carry bit forward.
+![Four byte adders separated by three banks of registers](/pipelined-adder32-verilog.svg)
 
-![hardware implementation](/pipelined-adder32-verilog.svg)
+By the time I've written `byte2`, I know pretty much what `byte3` and `byte4` are going to look like. I'd rather not have to write them, especially if I might change my mind later and go with eight 4-bit adders instead.
 
-Looking closely at this code, a few things make Verilog painful to write:
+Fair enough, Verilog has `generate`. But even if I never have to copy and paste another line of Verilog, there's still something about this implementation that bothers me.
 
-1. **Repetition and poor extensibility.** All four stages are copy-pasted by hand, leaving a lot of boilerplate. Worse, it isn't extensible: if we want an 8-stage adder instead, we either have to rewrite the module from scratch or fight Verilog's clunky `generate` blocks, which is exhausting.
+How many cycles does `A[23:16]` have to wait before it gets added to `B[23:16]`?
 
-2. **No abstraction over time.** Time is a first-class dimension in hardware. Conceptually, "delay `A[23:16]` by 2 cycles" is a single idea describing how data moves across clock cycles. In Verilog, though, we have to manually thread it through `s1_a` and `s2_a` inside a flat `always` block, which is neither intuitive nor pleasant to write. Once a design gets complex, you end up juggling a pile of intermediate wires and registers that are hard to write and even harder to read.
+Two. Where in the code did I say that?
 
-3. **Weak typing.** Another mistake I make all the time is getting a bit-vector width wrong. While Verilog does track vector widths, the language itself silently truncates or zero-extends rather than treating them as type errors. On top of that, when everything is just a `reg` or `wire`, it's hard to tell what each signal is actually for.
+I can find the addition easily enough. It uses `s2_a[23:16]`. To see how that byte got there, I have to go back to the `always` block and trace it through these two assignments:
 
-Fortunately, higher-level HDLs give us much better tools for these problems. Next, let's look at how Chisel makes hardware generation more composable and functional.
+```verilog
+{s1_a, s1_b} <= {A[31:8], B[31:8]};
+{s2_a, s2_b} <= {s1_a[31:16], s1_b[31:16]};
+```
 
-## Abstracting Structures
+The `2` in `s2_a` gives it away, of course. I put it there myself. But I'd much rather write something like `delay(A[23:16], 2)` and use the result directly in the addition. I could write a parameterized delay module in Verilog, but then I'd have to instantiate it and give its output wire yet another name.
 
-No matter what language we choose, the final goal is still to describe hardware—so let's start from the circuit itself and see how we can describe the structure more cleanly.
+And while we're looking at the addition, what's with all those zeros?
 
-First, let's cut those horizontal registers vertically along the 4 byte lanes. We end up with the exact same physical flip-flops, just regrouped into 4 vertical columns:
+```verilog
+wire [8:0] byte1 = {1'b0, A[7:0]} + {1'b0, B[7:0]} + {8'b0, cin};
+```
 
-![column view of the pipelined adder](/pipelined-adder32.jpg)
+I get bit widths wrong often enough that I'd rather be explicit about keeping the carry. As it happens, I could leave out all that padding here. The 9-bit assignment target already gives the addition enough room for the carry.
 
-Once we view the diagram by column, every column `i` (`0..3`) follows the exact same 4-part recipe:
+So when I read `A[7:0] + B[7:0] + cin` and want to know whether it keeps the carry, I sometimes have to look to the left of the `=`. I'd like to be able to tell from the addition itself.
 
-1. **Top (input delay):** Take byte `i` of `A` and `B`, and pass each through `i` registers.
-2. **Middle (adder):** Add those two delayed bytes together with the incoming carry.
-3. **Right (carry chain):** Pass the carry-out bit through 1 register to the next column (or straight to `cout` on the last column).
-4. **Bottom (output delay):** Pass the 8-bit sum through `stages - 1 - i` registers.
+## Looking at the Circuit Differently
 
-Chisel is an HDL embedded in [Scala](https://www.scala-lang.org): you write a regular Scala program that runs at compile (elaboration) time to wire up the circuit. To translate our 4-part recipe into Chisel, we only need four building blocks:
+Let's go back to the diagram. There's a good reason I ended up with names like `s2_a`. If I draw a horizontal line across the pipeline at the second register bank and ask what I need to save there, the upper 16 bits of `A` are a perfectly sensible answer.
 
-- **Module I/O (`IO(new Bundle { ... })`, `.W`, `:=`):** Instead of Verilog's flat port list, Chisel groups inputs and outputs into a typed `Bundle`. `.W` turns a Scala `Int` into a hardware bit-width (e.g., `UInt(width.W)`), and `:=` wires a signal to a port. Every `Module` also gets an implicit clock and reset, so we don't even have to write `clk` or `rst_n`.
-- **Delay chains (`ShiftRegister(in, n, init, en)`, `.U`, `.B`):** Chains `n` flip-flops in series, initialized to `init` on reset and shifted whenever `en` is high. Here `0.U(chunk.W)` is a `chunk`-bit unsigned zero, and `true.B` is a hardware boolean `true`. When `n == 0`, `ShiftRegister` inserts no registers at all—just a plain wire.
-- **Width-preserving addition (`+&`):** Plain `+` in Chisel keeps the operand width and drops the carry. `aIn +& bIn` widens the sum by 1 bit (from 8 bits to 9), replacing Verilog's manual `{1'b0, ...}` zero-padding.
-- **Single-cycle register (`RegNext(sig, init)`):** Inserts one flip-flop reset to `init` (here `false.B`).
+But a moment ago I was asking a different question. I wanted to know what happens to one particular byte of `A` on its way through the circuit.
 
-With those pieces, the code practically writes itself:
+What if I draw the lines vertically instead?
 
-- "Do this for columns `0..3`" → `for (i <- 0 until stages)`
-- "Pass through `n` registers in a row" → `ShiftRegister(sig, n, 0.U(chunk.W), true.B)`
-- "Feed carry-out to the next column" → keep a Scala handle `var carry = io.cin`, and at the end of each iteration reassign `carry = RegNext(fullSum(chunk), false.B)` so column `i + 1` wires to the output of that flip-flop.
-- "Combine the 4 bottom outputs into `SUM`" → collect each column's output wire in `sumSlices(i)`, then stitch them together with `Cat(sumSlices.toSeq.reverse)`.
+![The same adder grouped into columns, one for each pair of input bytes](/pipelined-adder32.jpg)
 
-Putting it all together:
+Follow `A[23:16]` down its column. It waits two cycles for the carry from the lower 16 bits. Then it gets added to the corresponding byte of `B` and the carry. Its eight bits of the sum wait one more cycle for the most significant byte to finish.
+
+Now look at the least significant byte. It gets added right away, but its result has to wait three cycles. At the other end, the most significant byte waits all three cycles up front.
+
+Every column has the same three cycles of delay. All that changes is where I put the adder.
+
+Numbering the columns from zero, column `i` needs `i` registers before the addition on each input path and `stages - 1 - i` registers after it on the sum path. The carry travels sideways through one register to the next column.
+
+That's the version of the circuit I'd like to write down.
+
+## Describing the Circuit in Chisel
+
+[Chisel](https://www.chisel-lang.org/) is a hardware description language embedded in Scala. A Chisel program is a Scala program that runs to construct a circuit. This step is called *elaboration*.
+
+Here's how I'd get the third byte of `A` to its adder:
+
+```scala
+val aIn = ShiftRegister(io.a(23, 16), 2, 0.U(8.W), true.B)
+```
+
+There's the `2` I was looking for.
+
+The last two arguments say that the registers reset to an 8-bit zero and shift on every cycle. I'll be doing that a lot, so let me give it a shorter name:
+
+```scala
+def delay(x: UInt, n: Int): UInt =
+  ShiftRegister(x, n, 0.U(chunk.W), true.B)
+```
+
+Here `chunk` is the number of bits per column, eight in our case. Now I can write the whole column almost exactly as I described it:
+
+```scala
+val aIn = delay(io.a(hi, lo), i)
+val bIn = delay(io.b(hi, lo), i)
+val fullSum = (aIn +& bIn) + carry
+val sumSlice = delay(fullSum(chunk - 1, 0), stages - 1 - i)
+```
+
+I particularly like the little `&` in `+&`. Adding two 8-bit numbers with `+&` gives me a 9-bit result. A plain `+` is enough for the incoming carry, since even `255 + 255 + 1` fits in 9 bits.
+
+And since `delay(x, 0)` just gives me `x`, I don't have to treat the first and last columns specially when wiring up the data paths.
+
+Here's the full adder:
 
 ```scala
 import chisel3._
 import chisel3.util.{Cat, ShiftRegister}
 
 class PipelinedAdder(val width: Int = 32, val stages: Int = 4) extends Module {
-  require(width % stages == 0, "width must be divisible by stages")
+  require(width > 0 && stages > 0 && width % stages == 0)
   val chunk = width / stages
 
   val io = IO(new Bundle {
@@ -131,6 +172,9 @@ class PipelinedAdder(val width: Int = 32, val stages: Int = 4) extends Module {
     val cout = Output(Bool())
   })
 
+  def delay(x: UInt, n: Int): UInt =
+    ShiftRegister(x, n, 0.U(chunk.W), true.B)
+
   val sumSlices = new Array[UInt](stages)
   var carry: Bool = io.cin
 
@@ -138,11 +182,10 @@ class PipelinedAdder(val width: Int = 32, val stages: Int = 4) extends Module {
     val lo = i * chunk
     val hi = lo + chunk - 1
 
-    val aIn = ShiftRegister(io.a(hi, lo), i, 0.U(chunk.W), true.B)
-    val bIn = ShiftRegister(io.b(hi, lo), i, 0.U(chunk.W), true.B)
-
+    val aIn = delay(io.a(hi, lo), i)
+    val bIn = delay(io.b(hi, lo), i)
     val fullSum = (aIn +& bIn) + carry
-    sumSlices(i) = ShiftRegister(fullSum(chunk - 1, 0), stages - 1 - i, 0.U(chunk.W), true.B)
+    sumSlices(i) = delay(fullSum(chunk - 1, 0), stages - 1 - i)
 
     if (i < stages - 1) {
       carry = RegNext(fullSum(chunk), false.B)
@@ -155,30 +198,33 @@ class PipelinedAdder(val width: Int = 32, val stages: Int = 4) extends Module {
 }
 ```
 
-Looking back at the problems Verilog had in the previous section, we can see how Chisel addresses each of them:
+I could have drawn those vertical lines just as well while writing Verilog. What's nice about Chisel is that once I've spotted the pattern, I can wrap the register chain in a function and use its result wherever I'd use an ordinary signal.
 
-1. **Extensibility via classes:** Now we can pass whatever `width` and `stages` we want without modifying the module.
+## What Exactly Are We Folding?
 
-2. **Time abstraction via `ShiftRegister`:** Delaying a signal across clock cycles is now a single composable expression instead of manually threaded registers.
+There's one line in that loop I want to take a closer look at:
 
-3. **Stronger typing:** Distinct types like `UInt` and `Bool` make it much clearer what each signal represents—and catch width and type mistakes at compile time.
+```scala
+carry = RegNext(fullSum(chunk), false.B)
+```
 
-Pretty neat, right?
+What exactly am I mutating here?
 
-## Becoming Functional Hardware
+If I unroll the loop by hand, the first two iterations look roughly like this:
 
-But why is this vertical perspective better than the horizontal one? From a PL perspective, this actually points to something pretty deep.
+```scala
+val carry0 = io.cin
+val sum0   = (a0 +& b0) + carry0
+val carry1 = RegNext(sum0(chunk), false.B)
+val sum1   = (a1 +& b1) + carry1
+val carry2 = RegNext(sum1(chunk), false.B)
+```
 
-Looking back at how we modeled the hardware, the horizontal version views everything in terms of **time**. We describe what needs to happen on each clock tick, which stems directly from Verilog's `always @(posedge clk)` syntax.
+Here `a0`, `b0`, `a1`, and `b1` are the inputs after their respective delays. When I get to `carry2`, `carry1` is still there, wired to the second adder. It's the Scala variable `carry` that used to refer to one signal and now refers to another.
 
-On the other hand, the vertical version views everything in terms of **data**. Instead of slicing the circuit by clock cycle, we follow each byte slice as a piece of data flowing through a sequence of transformations.
+In fact, if I wanted to pick up halfway through constructing the circuit, what would I need from the previous iterations? The sum slices I've built so far and the carry to feed into the next column.
 
-This reflects two classic ways of thinking about constructing software (or hardware):
-
-- **Imperative / procedural thinking:** Organizing code around step-by-step state updates, as in most C-family languages.
-- **Functional / dataflow thinking:** Organizing code around how values are transformed, as in functional languages like Haskell and OCaml. More and more modern languages (Rust, Swift, etc.) have adopted these ideas too.
-
-Even though our Chisel snippet already leans in this direction, it still uses an imperative `for` loop and a mutable `var carry` at elaboration time to wire the columns together. We can also write it in a purely functional way:
+That sounds suspiciously like the accumulator of a left fold.
 
 ```scala
 val (sumSlices, cout) = (0 until stages).foldLeft((Vector.empty[UInt], io.cin)) {
@@ -186,11 +232,10 @@ val (sumSlices, cout) = (0 until stages).foldLeft((Vector.empty[UInt], io.cin)) 
     val lo = i * chunk
     val hi = lo + chunk - 1
 
-    val aIn = ShiftRegister(io.a(hi, lo), i, 0.U(chunk.W), true.B)
-    val bIn = ShiftRegister(io.b(hi, lo), i, 0.U(chunk.W), true.B)
-
-    val fullSum   = (aIn +& bIn) + carry
-    val sumSlice  = ShiftRegister(fullSum(chunk - 1, 0), stages - 1 - i, 0.U(chunk.W), true.B)
+    val aIn = delay(io.a(hi, lo), i)
+    val bIn = delay(io.b(hi, lo), i)
+    val fullSum = (aIn +& bIn) + carry
+    val sumSlice = delay(fullSum(chunk - 1, 0), stages - 1 - i)
     val nextCarry = if (i < stages - 1) RegNext(fullSum(chunk), false.B) else fullSum(chunk)
 
     (slices :+ sumSlice, nextCarry)
@@ -200,6 +245,40 @@ io.sum  := Cat(sumSlices.reverse)
 io.cout := cout
 ```
 
-No `var`, no mutable array, the carry chain is literally just a `foldLeft` over the stages, generating the exact same circuit. Don't worry, I'll stop here before I try to refactor the carry bit into `State` monad (Actually, I also don't know how to do this XD").
+I'm not sure I'd actually prefer this version to the `for` loop. But I find it amusing that one of the first things you learn to do with a fold is add up a list of numbers, and here I'm using one to build an adder.
 
-Too bad my digital logic labs still require Verilog. Technically Chisel compiles to Verilog, so I _could_ submit its output—though I'm pretty sure my TA does not want to grade machine-generated Verilog. Back to writing `s1_a` and `s2_a` by hand it is.
+The fold is over by the time the circuit performs its first addition.
+
+## Can We Put Time into Types?
+
+One last thing. Can you spot the bug here?
+
+```scala
+val aIn = delay(io.a(hi, lo), i)
+val bIn = delay(io.b(hi, lo), i + 1)
+val fullSum = (aIn +& bIn) + carry
+```
+
+Both inputs have the right width. The addition still keeps the carry. But if I feed the pipeline a new pair of numbers every cycle, I'm now adding a byte of `A` to a byte of `B` from the *previous* pair.
+
+Wouldn't it be nice if that were a type error?
+
+Suppose `Signal t a` were a signal carrying values of type `a`, delayed by `t` cycles relative to a common input. In something vaguely resembling Haskell, I could give a one-cycle delay and a widening addition the following types:
+
+```haskell
+delay1 :: Signal t a -> Signal (t + 1) a
+
+add :: Signal t (UInt n)
+    -> Signal t (UInt n)
+    -> Signal t (UInt (n + 1))
+```
+
+The two occurrences of `t` in the arguments to `add` would rule out my off-by-one mistake. And to put all the sum slices back together, I'd want the type checker to see that they arrive at the same time. That would mean proving, for every column `i`, that `i + (stages - 1 - i)` is just `stages - 1`.
+
+I started out wanting to write a `2` somewhere. Now I want the compiler to check that it's the right `2`.
+
+Anyway, my digital logic labs still require Verilog.
+
+Technically, Chisel can generate Verilog, so I *could* just submit the generated code. I'm not sure my TA would appreciate that, though.
+
+Back to `s1_a` and `s2_a` it is.
